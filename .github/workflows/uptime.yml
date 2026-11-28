@@ -9,11 +9,14 @@ on:
       base_url:
         description: 'Environment base URL to probe'
         required: false
-        default: 'https://www.afrikoba.com'
+        default: 'https://app.afrikoba.com'
 
 # Continuous availability monitoring (AFK-INST-24 SLA core API >= 99.5% monthly,
 # AFK-INST-23 Operations Runbook "monitoring"): probes live endpoints and fails the
 # run on a sustained non-200 so status pages/alerts can key off this workflow.
+# Production target follows DEPLOYMENT.md §5: https://app.afrikoba.com/health.
+# Do not point this workflow at a marketing host: www.afrikoba.com had an expired
+# TLS certificate, which curl reports only as HTTP 000 when invoked with -s.
 # Probe set (side-effect free, no SMS ever sent):
 #   /health                - liveness + db check
 #   /                      - landing page (public)
@@ -35,41 +38,55 @@ jobs:
         run: |
           URL="${{ github.event.inputs.base_url }}"
           if [ -z "$URL" ]; then URL="${{ vars.PROD_BASE_URL }}"; fi
-          if [ -z "$URL" ]; then URL="https://www.afrikoba.com"; fi
+          if [ -z "$URL" ]; then URL="https://app.afrikoba.com"; fi
           HOST=$(printf '%s' "$URL" | sed 's#^[a-z]*://##; s#/.*$##; s:/*$::')
-          if [ "$HOST" = "www.afrikoba.com" ] || [ "$HOST" = "afrikoba.com" ]; then
-            IS_PROD=true
-          else
-            IS_PROD=false
-          fi
+          case "$HOST" in
+            staging.afrikoba.com|localhost|127.0.0.1) IS_PROD=false ;;
+            *.afrikoba.com) IS_PROD=true ;;
+            *) IS_PROD=false ;;
+          esac
           echo "url=$URL" >> "$GITHUB_OUTPUT"
           echo "is_prod=$IS_PROD" >> "$GITHUB_OUTPUT"
+          echo "Resolved base URL: $URL (production=$IS_PROD)"
 
       - name: Probe /health
         run: |
           url=$(printf '%s' "${{ steps.url.outputs.url }}" | sed 's:/$::')
           ok=0
+          err_file=$(mktemp)
           for i in 1 2 3; do
-            code=$(curl -s -o /dev/null -w '%{http_code}' "$url/health") || true
+            : > "$err_file"
+            code=$(curl -sS -o /dev/null -w '%{http_code}' \
+              --connect-timeout 5 --max-time 15 "$url/health" 2>"$err_file") || true
             if [ "$code" = "200" ]; then ok=1; echo "/health OK (attempt $i)"; break; fi
+            echo "/health attempt $i returned $code"
+            if [ -s "$err_file" ]; then sed 's/^/  curl: /' "$err_file"; fi
             sleep 5
           done
-          if [ "$ok" != "1" ]; then echo "::error::/health not 200 (last $code)"; exit 1; fi
+          if [ "$ok" != "1" ]; then
+            echo "::error::/health not 200 (last $code) for $url/health"
+            echo "::error::Check TLS certificate, DNS and backend availability on $url"
+            rm -f "$err_file"
+            exit 1
+          fi
+          rm -f "$err_file"
 
       - name: Probe landing page
         run: |
           url=$(printf '%s' "${{ steps.url.outputs.url }}" | sed 's:/$::')
-          code=$(curl -s -o /dev/null -w '%{http_code}' "$url/")
-          if [ "$code" != "200" ]; then echo "::error::landing page returned $code"; exit 1; fi
+          code=$(curl -sS -o /dev/null -w '%{http_code}' \
+            --connect-timeout 5 --max-time 15 "$url/") || true
+          if [ "$code" != "200" ]; then echo "::error::landing page returned $code for $url/"; exit 1; fi
           echo "landing OK"
 
       - name: Probe readiness /health/db (production)
         if: steps.url.outputs.is_prod == 'true'
         run: |
           url=$(printf '%s' "${{ steps.url.outputs.url }}" | sed 's:/$::')
-          code=$(curl -s -o /dev/null -w '%{http_code}' "$url/health/db")
-          if [ "$code" != "200" ]; then echo "::error::/health/db returned $code"; exit 1; fi
-          body=$(curl -s "$url/health/db")
+          code=$(curl -sS -o /dev/null -w '%{http_code}' \
+            --connect-timeout 5 --max-time 15 "$url/health/db") || true
+          if [ "$code" != "200" ]; then echo "::error::/health/db returned $code for $url/health/db"; exit 1; fi
+          body=$(curl -sS --connect-timeout 5 --max-time 15 "$url/health/db") || true
           echo "$body" | grep -q '"db"' || { echo "::error::/health/db missing db status"; exit 1; }
           echo "production readiness OK"
 
@@ -77,19 +94,22 @@ jobs:
         if: steps.url.outputs.is_prod == 'false'
         run: |
           url=$(printf '%s' "${{ steps.url.outputs.url }}" | sed 's:/$::')
-          code=$(curl -s -o /dev/null -w '%{http_code}' "$url/api/v1/docs.json")
-          if [ "$code" != "200" ]; then echo "::error::api docs returned $code"; exit 1; fi
+          code=$(curl -sS -o /dev/null -w '%{http_code}' \
+            --connect-timeout 5 --max-time 15 "$url/api/v1/docs.json") || true
+          if [ "$code" != "200" ]; then echo "::error::api docs returned $code for $url/api/v1/docs.json"; exit 1; fi
           echo "api specs OK"
 
       - name: Probe auth stack (no SMS)
         run: |
           url=$(printf '%s' "${{ steps.url.outputs.url }}" | sed 's:/$::')
           # Invalid phone: rejected by zod before any OTP/SMS is produced.
-          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$url/api/v1/auth/send-otp" \
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$url/api/v1/auth/send-otp" \
+            --connect-timeout 5 --max-time 15 \
             -H 'Content-Type: application/json' -d '{"phoneNumber":"not_a_phone"}') || true
           if [ "$code" != "400" ]; then echo "::error::send-otp validation returned $code (expect 400)"; exit 1; fi
           # Invalid token: JWT middleware must reject before the route handler.
-          code2=$(curl -s -o /dev/null -w '%{http_code}' "$url/api/v1/wallet/balance" \
+          code2=$(curl -sS -o /dev/null -w '%{http_code}' "$url/api/v1/wallet/balance" \
+            --connect-timeout 5 --max-time 15 \
             -H 'Authorization: Bearer invalid.token.value') || true
           if [ "$code2" != "401" ] && [ "$code2" != "403" ]; then echo "::error::wallet/balance unauth returned $code2 (expect 401/403)"; exit 1; fi
           echo "auth stack OK (send-otp=$code, unauth wallet=$code2)"
@@ -97,4 +117,5 @@ jobs:
       - name: Latency snapshot
         run: |
           url=$(printf '%s' "${{ steps.url.outputs.url }}" | sed 's:/$::')
-          curl -s -o /dev/null -w 'health_latency_ms=%{time_total}\n' "$url/health"
+          curl -sS -o /dev/null -w 'health_latency_ms=%{time_total}\n' \
+            --connect-timeout 5 --max-time 15 "$url/health"
